@@ -32,10 +32,13 @@ adb 截屏 → 模板匹配定位 UI → 状态机判断当前界面 → 模拟�
 ┌─────────────────────────────────────────────────────────┐
 │ 入口层  main.py                CLI：doctor / capture /  │
 │                                templates / run / monitor│
+
 ├─────────────────────────────────────────────────────────┤
-│ 监控层  monitor_gui.py         实时画面 + 当前操作窗口  │
+│ 监控层  monitor_gui.py         多开实时画面 + 当前操作  │
 │         core/monitor.py        事件总线（步骤/识别/动作）│
 │         core/frames.py         后台截屏、缓存与断线重连  │
+│         core/mumu.py           MuMu 实例查询/启动/端口   │
+│         core/emulators.py      命名清单（emulators.json）│
 ├─────────────────────────────────────────────────────────┤
 │ 编排层  tasks/*.py             每个游戏的业务步骤        │
 │         core/flow.py           截图→识别→动作 的循环封装 │
@@ -50,7 +53,7 @@ adb 截屏 → 模板匹配定位 UI → 状态机判断当前界面 → 模拟�
 │         core/logger.py         日志 + 失败截图           │
 │         core/imageio.py        中文路径安全的图片读写    │
 └─────────────────────────────────────────────────────────┘
-              MuMu 模拟器（127.0.0.1:16384）
+       MuMu 实例 0 / 1 / 2 …（127.0.0.1:16384、16416、16448 …）
 ```
 
 设计原则：
@@ -66,8 +69,10 @@ adb 截屏 → 模板匹配定位 UI → 状态机判断当前界面 → 模拟�
 ```text
 game-auto/
 ├─ main.py                       CLI 入口，装配依赖并分发子命令
-├─ monitor_gui.py                可视化监控窗口（Tkinter，实时画面 + 当前操作）
-├─ config.yaml                   设备/识别/动作/日志配置
+├─ monitor_gui.py                多开监控窗口（Tkinter，每台模拟器一个标签页）
+├─ build.py                      打包脚本：用 PyInstaller 封装成 Windows exe
+├─ emulators.json                运行时生成：模拟器名称与 ADB 端口清单
+├─ config.yaml                   设备/识别/动作/日志/MuMu 配置
 ├─ requirements.txt              依赖（已兼容 Python 3.8）
 ├─ README.md                     本文件
 │
@@ -79,6 +84,8 @@ game-auto/
 │  ├─ flow.py                    流程封装：wait / click / click_if_exists / wait_gone / save_failure
 │  ├─ monitor.py                 监控事件总线：当前操作、识别框、点击落点
 │  ├─ frames.py                  后台截屏：缓存最新帧、供界面与任务共用、断线重连
+│  ├─ mumu.py                    MuMuManager 封装：列实例、读 ADB 端口、启动实例
+│  ├─ emulators.py               多开清单读写：名称 + serial + 实例序号
 │  ├─ config.py                  读取 config.yaml → 带默认值的配置对象
 │  ├─ logger.py                  控制台+文件日志、失败截图落盘
 │  └─ imageio.py                 中文路径安全的 PNG 读写（规避 cv2 的 Windows 路径问题）
@@ -91,10 +98,12 @@ game-auto/
 │  └─ templates/
 │     └─ tata/                   塔塔冒险队的模板图目录（README.txt 是截图规范）
 │
-└─ logs/                         运行时生成
-   ├─ YYYYMMDD.log               当天日志
-   ├─ captures/                  `capture` 命令截的图，用来裁剪模板
-   └─ failures/                  失败现场截图
+├─ logs/                         运行时生成
+│  ├─ YYYYMMDD.log               当天日志
+│  ├─ captures/                  `capture` 命令截的图，用来裁剪模板
+│  └─ failures/                  失败现场截图
+│
+└─ dist/                         打包生成：可执行文件与同目录的配置、模板
 ```
 
 关键文件各自的职责边界：
@@ -108,7 +117,10 @@ game-auto/
 | `tasks/tata_daily.py` | "先点邮件、再签到、再日常"这类业务顺序 | ADB、图像算法细节 |
 | `core/monitor.py` | 发布"当前操作/识别结果/动作坐标"事件 | 画界面、执行任务 |
 | `core/frames.py` | 后台截屏、缓存最新帧、断线重连 | 业务判断 |
-| `monitor_gui.py` | 实时画面渲染、操作文字与日志展示、任务启停 | 找图、点击 |
+| `core/mumu.py` | 查询 MuMu 实例、解析 ADB 端口、启动实例 | 界面布局、任务逻辑 |
+| `core/emulators.py` | 读写 `emulators.json`（名称/端口/实例序号） | 连接设备、启动实例 |
+| `monitor_gui.py` | 多开标签页、实时画面、操作与日志展示、单台任务启停、添加/命名/移除模拟器 | 找图、点击 |
+| `build.py` | 调用 PyInstaller、把配置与模板复制到产物目录 | 任务逻辑、界面布局 |
 | `main.py` | 组装对象、参数解析、退出码 | 业务逻辑 |
 
 ---
@@ -134,7 +146,8 @@ python -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/sim
 
 ### 4.3 连接端口与 adb 路径
 
-- MuMu 第一个实例默认 `127.0.0.1:16384`，多开实例端口递增（实例 1 是 `16416`）。端口也可以从实例配置文件里的 `nat.port_forward.adb.host_port` 确认。
+- MuMu 第一个实例默认 `127.0.0.1:16384`，多开实例端口递增（实例 1 是 `16416`，实例 2 是 `16448`）。端口以实例配置中的 `nat.port_forward.adb.host_port` 为准。
+- **没启动过的实例**配置文件里还没有端口，界面会先按默认规则（`16384 + 32 × 序号`）估算，启动后自动校正并保存。
 - MuMu 自带 adb，本机（MuMu 15 / Android 15）的实际路径是：
 
 ```yaml
@@ -143,7 +156,14 @@ device:
   serial: "127.0.0.1:16384"
 ```
 
-换机器或换 MuMu 版本时，到安装目录下找 `nx_device\<版本>\shell\adb.exe`；`MuMuManager.exe` 在同级的 `nx_main\` 下，可用 `MuMuManager.exe info -v 0` 查看实例状态与端口。
+换机器或换 MuMu 版本时，到安装目录下找 `nx_device\<版本>\shell\adb.exe`；`MuMuManager.exe` 在同级的 `nx_main\` 下。
+
+监控界面会按 adb 路径**自动定位** `MuMuManager.exe`；自动定位失败时可以显式配置：
+
+```yaml
+mumu:
+  manager: "D:/Program Files/Netease/MuMu/nx_main/MuMuManager.exe"
+```
 
 > 如果 `adb devices` 显示 `offline`，先执行 `adb kill-server` 再重试。
 > 如果提示 `adb server version doesn't match`，说明系统里还有另一个 adb 在跑，统一改用 MuMu 自带的 adb 即可。
@@ -168,25 +188,68 @@ python main.py templates
 # 4. 执行日常任务
 python main.py run --task daily
 
-# 5. 打开可视化监控窗口（实时画面 + 当前操作）
+# 5. 打开多开监控窗口（实时画面 + 当前操作 + 模拟器启停）
 python main.py monitor
 ```
 
 `doctor` 的返回码：`0` 通过、`1` 设备问题、`2` 模板缺失。
 `run` 的返回码：`0` 成功、`1` 设备异常、`2` 模板缺失、`3` 任务中断、`130` 手动停止。
 
-### 5.1 监控窗口
+### 5.1 多开监控窗口
 
-`python main.py monitor` 打开一个 Tkinter 窗口，用来"看着机器人操作"：
+`python main.py monitor` 打开一个 Tkinter 窗口，每台模拟器一个标签页：
 
-- **实时镜像**：后台线程持续截屏，画面约 5~8 帧/秒，窗口缩放时自动保持宽高比。
-- **当前操作**：显示任务此刻在做什么（如"点击 btn_mail""等待 home_marker 出现"）。
+- **添加与命名**：点顶部"添加模拟器"，从 MuMu 实例下拉框里选一台（显示序号、MuMu 名称、运行状态、ADB 端口），填一个自己的名字（如"主号""小号"），确定即新增标签页。找不到 `MuMuManager.exe` 时也可手动填写端口。
+- **启动模拟器**：每台模拟器有"启动模拟器"按钮，直接调用 MuMuManager 启动对应实例；模拟器未启动也可以先开窗口，后台截屏线程会持续重连，启动完成后自动出画面。
+- **实时镜像**：后台线程持续截屏，画面约 5~8 帧/秒，窗口缩放时自动保持宽高比；当前标签页约 5 帧/秒，后台标签页降到 1 帧/秒，多开时不会把 adb 压满。
+- **当前操作**：显示该台模拟器此刻在做什么（如"点击 btn_mail""等待 home_marker 出现"）。
 - **叠加标记**：绿色框是最近一次模板命中（带模板名与分数），橙色圆圈/箭头是最近 2 秒内的点击与滑动落点。
-- **连接状态**：顶部显示在线/离线、分辨率与帧率。MuMu 没启动也可以先开窗口，模拟器启动后会自动重连出画面。
-- **界面控任务**：顶部选任务名点"开始任务"即可执行；"停止"是协作式的，会在当前等待/轮询结束后退出，不会强杀 adb 命令。
-- 窗口日志区与 `logs/YYYYMMDD.log` 同步输出。
+- **状态**：顶部显示在线/离线、分辨率与帧率，窗口顶部汇总"已配置 N 台 · 在线 M 台"。
+- **界面控任务**：顶部选任务名后，在任意标签页点"开始任务"即可只对该台执行；"停止"是协作式的，会在当前等待/轮询结束后退出，不会强杀 adb 命令。多台可以同时各跑各的任务。
+- **改名 / 移除**：标签页内可改显示名；移除只删除本地清单，不会关闭 MuMu 实例。
+- 名称、端口与 MuMu 实例序号自动保存到 `emulators.json`，下次打开窗口直接恢复；首次运行没有该文件时，用 `config.yaml` 的 `device.serial` 生成一台"默认设备"。
+- 每台模拟器的日志都带 `[名称]` 前缀，同时写入窗口日志区与 `logs/YYYYMMDD.log`。
 
-> 监控窗口与 `python main.py run` 不要同时运行：两者会争抢同一路 adb 截图，画面会互相拖慢。
+> 监控窗口与 `python main.py run` 不要同时操作同一台模拟器：两者会争抢同一路 adb 截图，画面会互相拖慢。
+
+### 5.2 打包为可执行文件
+
+打包后目标机器不需要装 Python，双击 exe 直接打开多开监控台：
+
+```powershell
+python build.py                 # 单文件：dist/game-auto-monitor.exe
+python build.py --onedir        # 目录版：dist/game-auto-monitor/game-auto-monitor.exe
+```
+
+`build.py` 会自己检查 PyInstaller（缺失时自动安装），打包完成后还会：
+
+- 把 `config.yaml`、`assets/` 复制到 exe 同目录；已存在则保留你改过的版本，只有加 `--overwrite-config` 才覆盖；
+- 清理 `build/` 中间文件，加 `--keep-build` 可保留用于排查。
+
+产物目录（单文件模式）：
+
+```text
+dist/
+├─ game-auto-monitor.exe        双击打开多开监控台
+├─ config.yaml                  外部配置优先于打包内置的配置
+├─ assets/templates/tata/       新增或替换模板图后无需重新打包
+└─ logs/                        日志与失败截图（首次运行自动创建）
+```
+
+要点：
+
+- 程序优先读取 **exe 旁边的** `config.yaml` 与 `assets/`，找不到才回退到打包内置的那份，所以换机器只需改 `config.yaml` 里的 `device.adb` 与 `mumu.manager`。
+- `emulators.json` 同样生成在 exe 旁边；把整个 `dist/` 目录拷给别人时会连同命名清单一起带走。
+- exe 里只有 Python 程序：**MuMu 模拟器和 adb 不在包内**，目标机器必须先装好 MuMu，并让配置指向它自己的 `adb.exe`。
+- 单文件模式首次启动要把内置资源解包到临时目录，会比目录版慢几秒；在意启动速度就用 `--onedir`。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--onedir` | 生成目录版，启动更快、便于排查 |
+| `--console` | 保留控制台窗口，能看到完整堆栈；排查打包问题时用，建议配合 `--name` 以免覆盖正式产物 |
+| `--overwrite-config` | 用仓库中的 `config.yaml` 覆盖产物目录里的旧配置 |
+| `--keep-build` | 保留 `build/` 中间文件 |
+| `--name NAME` | 自定义产物名（默认 `game-auto-monitor`） |
 
 ---
 
@@ -255,6 +318,8 @@ TASKS = {"daily": tata_daily, "my_game": my_game_daily}
 | 现象 | 排查方向 |
 | --- | --- |
 | `设备未上线` | MuMu 是否开机；`config.yaml` 的 serial 端口是否正确；设置里 ADB 调试是否开启 |
+| 添加模拟器时看不到实例 | `mumu.manager` 是否指向正确的 `MuMuManager.exe`；在 MuMu 多开器中是否已创建实例 |
+| 某台模拟器端口对不上 | 先启动一次实例让 MuMu 写入端口，界面会自动校正；也可在"添加模拟器"里手动填写 |
 | `adb devices` 显示 offline | `adb kill-server` 后重连；MuMu 重启后再试 |
 | 截图全黑 / 解码失败 | 部分版本需改用 `adb shell screencap -p /sdcard/s.png` + `adb pull`；确认模拟器不是最小化状态 |
 | 匹配分数低（0.7~0.8） | 分辨率不一致、模板含动态内容、游戏画质/UI 缩放设置变了 |
@@ -262,6 +327,9 @@ TASKS = {"daily": tata_daily, "my_game": my_game_daily}
 | 一直等到超时 | 模板截的是错误界面；或者该步骤需要先上滑/切页 |
 | 中文路径报错 | 项目已统一用 `core/imageio.py` 读写图片，若自己新增图片读写请复用它 |
 | 日志在哪 | `logs/YYYYMMDD.log`；失败现场在 `logs/failures/` |
+| 双击 exe 没反应 | 用 `python build.py --console --name game-auto-debug` 重新打包，控制台会打印堆栈；同时看 exe 旁边 `logs/crash-*.log` |
+| 打包后提示找不到 adb / 模拟器 | exe 旁边的 `config.yaml` 里 `device.adb`、`mumu.manager` 是否指向本机 MuMu 安装路径 |
+| 打包后模板缺失 | 把 PNG 放到 `dist/assets/templates/tata/` 即可，不必重新打包 |
 
 调参优先级：先查分辨率 → 再重截模板 → 最后才调 `threshold`。把 `threshold` 降到 `0.7` 以下通常意味着模板该重做了。
 
@@ -269,8 +337,9 @@ TASKS = {"daily": tata_daily, "my_game": my_game_daily}
 
 ## 9. 当前边界
 
-- 单设备、单进程串行执行，没有多开并行调度。
+- 多开由监控界面管理：每台模拟器独立面板、独立任务线程，可同时运行；但**没有跨模拟器的批量编排**（"一键全部启动/全部跑任务"未实现），需要逐台点击。
 - 监控窗口是 Tkinter 逐帧刷图（约 5~8 帧/秒），不是视频流；需要更流畅可改用 scrcpy。
+- 多开共用同一套模板与颜色阈值：只有各实例分辨率、画质设置一致时识别才可靠，建议所有实例统一为 `1280x720`。
 - 模板不支持缩放，换分辨率需要重新截图。
 - 没有 OCR。需要读体力、次数、剩余时间时，安装 `rapidocr-onnxruntime` 并在 `core/vision.py` 里扩展一个 `read_text` 方法。
 - 任务流程没有断线重连和重试队列，异常直接中断并留现场截图（这是刻意保持简单）；监控窗口的截屏线程会自行重连设备。

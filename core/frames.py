@@ -112,6 +112,26 @@ class FrameSource:
         self._thread = None
 
     # ---------- 取帧 ----------
+    def set_interval(self, interval: float) -> None:
+        """调整后台截屏间隔。
+
+        使用场景：
+        - 多开监控台里非当前标签页不需要流畅画面，可拉长间隔降低 adb 压力；
+        - 切回某个标签页时再恢复较短间隔。
+
+        Args:
+            interval: 新的截屏间隔（秒），必须为正数。
+
+        Returns:
+            None。
+
+        Raises:
+            ValueError: interval 不为正数时。
+        """
+        if interval <= 0:
+            raise ValueError("interval 必须为正数")
+        self.interval = float(interval)
+
     def grab(self) -> np.ndarray:
         """取一帧"足够新"的画面。
 

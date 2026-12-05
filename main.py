@@ -12,13 +12,14 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from core import imageio
 from core.actions import Actions
-from core.config import PROJECT_ROOT, Config
+from core.config import Config, app_root, default_config_path
 from core.device import Device, DeviceError
 from core.flow import Flow
 from core.frames import FrameSource
@@ -28,7 +29,7 @@ from core.vision import TemplateMissing, Vision
 from tasks import tata_daily
 
 TASKS = {"daily": tata_daily}
-DEFAULT_CONFIG = PROJECT_ROOT / "config.yaml"
+DEFAULT_CONFIG = default_config_path()
 
 
 def load_config(path: Optional[Path]) -> Config:
@@ -193,7 +194,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     templates = sorted(p.name for p in config.template_dir.glob("*.png"))
     logger.info("已有模板: %d 张", len(templates))
 
-    missing = [name for name in tata_daily.REQUIRED_TEMPLATES if not (config.template_dir / (name + ".png")).exists()]
+    missing = [
+        name
+        for name in tata_daily.REQUIRED_TEMPLATES
+        if not (config.template_dir / (name + ".png")).exists()
+    ]
     if missing:
         logger.warning("日常任务缺少模板: %s", ", ".join(missing))
         logger.warning("先运行 `python main.py capture` 截图，裁剪后按同名放到模板目录")
@@ -310,10 +315,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
-    """打开可视化监控窗口。
+    """打开多开可视化监控窗口。
 
-    使用场景：需要实时查看模拟器画面、观察自动任务执行过程，或直接在界面里
-    启动/停止任务时执行 `python main.py monitor`。
+    使用场景：
+    - 需要同时观察多台 MuMu、给每台命名、按需启动实例时执行
+      `python main.py monitor`；
+    - 窗口内的每台模拟器都可以单独开始/停止任务。
 
     Args:
         args: 命令行参数，其中 `args.config` 指定配置文件路径。
@@ -327,25 +334,21 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     logger = setup_logger(config.log_dir)
 
-    # 监控模式下不预连接设备：MuMu 尚未启动时也应该能打开窗口，
-    # 由 FrameSource 的后台线程负责持续重连。
-    device = Device(
-        adb=config.device.adb,
-        serial=config.device.serial,
-        screenshot_retry=config.device.screenshot_retry,
-    )
-
     try:
         from monitor_gui import MonitorApp
     except ImportError as exc:
         logger.error("无法加载监控窗口（需要 Tkinter）: %s", exc)
         return 1
 
+    # 监控模式下不预连接任何设备：MuMu 未启动时也能打开窗口，
+    # 每台模拟器由各自的 FrameSource 后台线程持续重连。
     app = MonitorApp(
-        device=device,
+        config=config,
         logger=logger,
         tasks=TASKS,
-        flow_factory=lambda **kwargs: build_flow(config, device, logger, **kwargs),
+        flow_factory=lambda device, device_logger, **kwargs: build_flow(
+            config, device, device_logger, **kwargs
+        ),
     )
     try:
         return app.run()
@@ -363,7 +366,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         argv: 命令行参数列表；None 表示读取 `sys.argv`。
 
     Returns:
-        int: 子命令的退出码；未指定子命令时打印帮助并返回 0。
+        int: 子命令的退出码。打包成窗口程序后双击运行（没有任何参数）会直接
+        打开监控窗口；源码模式下没有参数则打印帮助并返回 0。
 
     Raises:
         SystemExit: argparse 在参数非法或请求帮助时抛出。
@@ -394,6 +398,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     if not args.command:
+        # 打包后的窗口程序没有控制台，双击运行时应直接进入监控界面
+        if getattr(sys, "frozen", False):
+            return cmd_monitor(args)
         parser.print_help()
         return 0
 
@@ -407,5 +414,57 @@ def main(argv: Optional[List[str]] = None) -> int:
     return handlers[args.command](args)
 
 
+def save_crash_log() -> Optional[Path]:
+    """把当前未捕获异常的堆栈写入崩溃日志文件。
+
+    使用场景：打包成窗口程序后没有控制台，启动或运行中的异常如果只抛到
+    stderr 就完全看不见；本函数保证异常至少留下一个可查看的文件。
+
+    Returns:
+        Optional[Path]: 日志写入成功返回文件路径；目录不可写时返回 None。
+
+    Raises:
+        None: 写日志本身的失败不会覆盖原始异常。
+    """
+    text = traceback.format_exc()
+    try:
+        log_dir = app_root() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / (
+            "crash-%s.log" % datetime.now().strftime("%Y%m%d-%H%M%S")
+        )
+        path.write_text(text, encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+def run_entry() -> int:
+    """进程入口：运行 `main` 并兜住未捕获异常。
+
+    使用场景：
+    - `python main.py` 与打包后的 exe 都经由本函数进入；
+    - 窗口模式下崩溃时先写 `logs/crash-*.log`，再尝试弹窗告知用户，
+      避免"双击没反应"的排查困境。
+
+    Returns:
+        int: `main` 的返回码；发生未捕获异常时返回 1。
+    """
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except Exception:
+        path = save_crash_log()
+        detail = "详细信息已写入: %s" % path if path else "无法写入崩溃日志"
+        try:
+            from tkinter import messagebox
+
+            messagebox.showerror("game-auto 启动失败", detail)
+        except Exception:  # noqa: BLE001 - 无图形环境时只留日志
+            pass
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_entry())

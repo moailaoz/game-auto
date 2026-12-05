@@ -22,6 +22,20 @@ class Device:
         serial: str = "127.0.0.1:16384",
         screenshot_retry: int = 2,
     ) -> None:
+        """记录连接参数，不做任何 IO。
+
+        使用场景：
+        - CLI 模式由 `main.build_device` 构造，并按配置决定是否立即连接；
+        - 监控界面为每台模拟器各构造一个实例（模拟器可能还未启动）。
+
+        Args:
+            adb: adb 可执行文件路径；`"adb"` 表示依赖系统 PATH。
+            serial: 设备地址，带端口（如 `127.0.0.1:16384`）时连接前会先 adb connect。
+            screenshot_retry: 截图失败重试次数，小于 1 时按 1 处理。
+
+        Returns:
+            None。
+        """
         self.adb = adb
         self.serial = serial
         self.screenshot_retry = max(1, screenshot_retry)
@@ -29,6 +43,21 @@ class Device:
 
     # ---------- ADB 底层 ----------
     def _run(self, args: Sequence[str], timeout: float = 20.0) -> bytes:
+        """执行一条 adb 命令并返回标准输出。
+
+        使用场景：`shell` / `connect` / `is_online` / `screencap` 的统一出口，
+        也是打包后排查"找不到 adb"问题的唯一错误来源。
+
+        Args:
+            args: 传给 adb 的参数（不含 adb 本身），如 ``["devices"]``。
+            timeout: 单次命令超时秒数。
+
+        Returns:
+            bytes: 命令的标准输出。
+
+        Raises:
+            DeviceError: adb 不存在、执行超时或返回码非 0 时。
+        """
         cmd = [self.adb] + list(args)
         try:
             proc = subprocess.run(
@@ -82,6 +111,13 @@ class Device:
         )
 
     def is_online(self) -> bool:
+        """判断设备当前是否在 `adb devices` 中处于 device 状态。
+
+        使用场景：`connect` 的轮询等待、监控界面刷新在线/离线状态时调用。
+
+        Returns:
+            bool: 在线返回 True；adb 不可用或设备未列出时返回 False。
+        """
         try:
             output = self._run(["devices"], timeout=8.0).decode("utf-8", "ignore")
         except DeviceError:
@@ -131,9 +167,42 @@ class Device:
 
     # ---------- 输入 ----------
     def tap(self, x: int, y: int) -> None:
+        """点击屏幕上的绝对坐标。
+
+        使用场景：`Actions.tap` 在模板匹配得到中心点后调用；监控界面画出的
+        橙色落点就是这个坐标。
+
+        Args:
+            x: 横坐标像素。
+            y: 纵坐标像素。
+
+        Returns:
+            None。
+
+        Raises:
+            DeviceError: adb 调用失败时由 `shell` 抛出。
+        """
         self.shell("input tap %d %d" % (int(x), int(y)), timeout=10)
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+        """从起点滑动到终点。
+
+        使用场景：`Actions.swipe_ratio` 把屏幕比例换算成像素后调用，用于列表
+        翻页、下拉刷新等操作。
+
+        Args:
+            x1: 起点横坐标像素。
+            y1: 起点纵坐标像素。
+            x2: 终点横坐标像素。
+            y2: 终点纵坐标像素。
+            duration_ms: 滑动耗时（毫秒），太小会被游戏当成一次点击。
+
+        Returns:
+            None。
+
+        Raises:
+            DeviceError: adb 调用失败时由 `shell` 抛出。
+        """
         self.shell(
             "input swipe %d %d %d %d %d"
             % (int(x1), int(y1), int(x2), int(y2), int(duration_ms)),
@@ -141,4 +210,15 @@ class Device:
         )
 
     def back(self) -> None:
+        """按一次系统返回键。
+
+        使用场景：`Actions.back` 在关闭弹窗、退出子界面时调用；`Flow.back`
+        可以连续调用多次。
+
+        Returns:
+            None。
+
+        Raises:
+            DeviceError: adb 调用失败时由 `shell` 抛出。
+        """
         self.shell("input keyevent 4", timeout=10)

@@ -30,3 +30,9 @@ actions:
 
 # 日志目录（失败截图会写到 logs/failures/）
 log_dir: "logs"
+
+# MuMu 多开管理（监控界面用）
+mumu:
+  # MuMuManager.exe 的完整路径；写 null 时按上面 adb 路径自动探测
+  # 本机为 "D:/Program Files/Netease/MuMu/nx_main/MuMuManager.exe"
+  manager: null
